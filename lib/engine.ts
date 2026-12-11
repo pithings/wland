@@ -490,7 +490,7 @@ export interface Engine {
   pointerMotion(conn: number, time: number, x: number, y: number, relative?: RelativeMotion): void;
   pointerEnter(conn: number, surface: number, x: number, y: number): void;
   pointerLeave(conn: number): void;
-  /** button: linux evdev code (BTN_LEFT 0x110, BTN_RIGHT 0x111, BTN_MIDDLE 0x112). */
+  /** button: linux evdev code (BTN_LEFT 0x110, BTN_RIGHT 0x111, BTN_MIDDLE 0x112, BTN_SIDE 0x113, BTN_EXTRA 0x114). */
   pointerButton(conn: number, time: number, button: number, pressed: boolean): void;
   /** axis 0 vertical, 1 horizontal; value in surface units; value120 high-res
    *  wheel steps (120 per detent). */

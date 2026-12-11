@@ -883,6 +883,54 @@ function wmRig(dom: ReturnType<typeof installFakeDom>,
   };
 }
 
+test('input: mouse side buttons pair through chords and cancel, and only handled auxclicks are consumed', () => {
+  const dom = installFakeDom();
+  try {
+    const r = wmRig(dom, { autoFocus: false });
+    r.commit(1, 5);
+    r.commit(2, 5);
+    const first = r.view.canvas(1, 5), second = r.view.canvas(2, 5), outside = dom.document.body;
+    const dispatch = (type: string, target: unknown, button: number, buttons: number) => {
+      let prevented = false;
+      dom.document.dispatch(type, { target, button, buttons, pointerType: 'mouse', pointerId: 1, clientX: 3, clientY: 3,
+        preventDefault() { prevented = true; } });
+      return prevented;
+    };
+    const seen = () => r.calls.filter((c) => c[0] === 'pointerButton').map(([, conn, , button, pressed]) => [conn, button, pressed]);
+    r.calls.length = 0;
+    assert.equal(dispatch('pointerdown', first, 3, 8), true);
+    dispatch('pointermove', first, 4, 24);
+    dispatch('pointermove', first, 4, 24); // duplicate transition cannot erase native suppression
+    dispatch('pointermove', first, -1, 24);
+    dispatch('pointermove', first, 3, 16);
+    dispatch('pointerup', second, 4, 0);
+    assert.deepEqual(seen(), [[1, 0x113, true], [1, 0x114, true], [1, 0x113, false], [1, 0x114, false]]);
+    assert.equal(dispatch('mouseup', outside, 4, 0), true, 'suppress handled side-button navigation on mouseup');
+    assert.equal(dispatch('auxclick', outside, 4, 0), true, 'the completed press belonged to the guest');
+    assert.equal(dispatch('pointerdown', outside, 4, 16), false);
+    assert.equal(dispatch('pointerup', outside, 4, 0), false);
+    assert.equal(dispatch('auxclick', outside, 4, 0), false, 'a new host gesture keeps its browser default');
+    r.calls.length = 0;
+    dispatch('pointerdown', first, 3, 8);
+    dispatch('pointercancel', first, -1, 0);
+    dispatch('pointerup', first, 3, 0);
+    assert.deepEqual(seen(), [[1, 0x113, true], [1, 0x113, false]], 'no second release after cancellation');
+    r.calls.length = 0;
+    dispatch('pointerdown', first, 4, 16);
+    dispatch('lostpointercapture', first, -1, 0);
+    dispatch('pointerup', second, 4, 0);
+    assert.deepEqual(seen(), [[1, 0x114, true], [1, 0x114, false]], 'capture loss releases only to the original connection');
+    r.calls.length = 0;
+    dispatch('pointerdown', first, 3, 8);
+    dispatch('pointermove', first, -1, 0);
+    dispatch('pointerup', first, 3, 0);
+    assert.deepEqual(seen(), [[1, 0x113, true], [1, 0x113, false]], 'buttonless motion repairs a missed release just once');
+    r.dispose();
+  } finally {
+    dom.uninstall();
+  }
+});
+
 test('view + wm: fullscreen fills the container, the geometry centred on black, raised and focused; back to its box and place; maximized under it stays at the origin', async () => {
   const dom = installFakeDom();
   try {
@@ -1737,7 +1785,7 @@ test('wm interactive: the embedder takes an app\'s move/resize, handed the press
     const el = r.el(1, 5);
     const doc = dom.document;
     const ev = (type: string, id: number, x: number, y: number, buttons: number, more: Record<string, unknown> = {}) =>
-      doc.dispatch(type, { target: canvas, button: 0, buttons, pointerId: id, clientX: x, clientY: y, pointerType: 'mouse', ...more });
+      doc.dispatch(type, { target: canvas, button: type === 'pointermove' ? -1 : 0, buttons, pointerId: id, clientX: x, clientY: y, pointerType: 'mouse', ...more });
     const names = () => r.calls.map((c) => c[0]);
     const left = el.style.left;
 
@@ -1747,10 +1795,10 @@ test('wm interactive: the embedder takes an app\'s move/resize, handed the press
     assert.deepEqual(asked, [[{ type: 'move', conn: 1, surface: 5 },
       { pointerId: 7, pointerType: 'touch', clientX: 10, clientY: 12, button: 0, buttons: 1 }]]);
     assert.deepEqual(r.calls, [], 'no leave: no grab of its own');
-    ev('pointermove', 7, 60, 12, 1);
+    ev('pointermove', 7, 60, 12, 1, { pointerType: 'touch' });
     assert.equal(el.style.left, left, 'the window is the embedder\'s to move');
     assert.deepEqual(names(), ['pointerMotion'], 'the app keeps the pointer (the embedder did not grab)');
-    ev('pointerup', 7, 60, 12, 0);
+    ev('pointerup', 7, 60, 12, 0, { pointerType: 'touch' });
     asked.length = 0;
     r.feed({ type: 'resize', conn: 1, surface: 5, edges: 8 });
     assert.deepEqual(asked, [], 'after the release: never asked');

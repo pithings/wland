@@ -188,7 +188,8 @@ export interface Input {
   dispose(): void;
 }
 
-const BTN: Record<number, number | undefined> = { 0: 0x110, 1: 0x112, 2: 0x111 }; // left, middle, right
+const BTN: Record<number, number | undefined> = { 0: 0x110, 1: 0x112, 2: 0x111, 3: 0x113, 4: 0x114 };
+const MOUSE_BUTTON_MASK = [1, 4, 2, 8, 16]; // PointerEvent.buttons, in button order
 // the keypad keys NumLock turns from navigation into digits
 const NUMLOCK_KEYS = new Set(['Numpad0', 'Numpad1', 'Numpad2', 'Numpad3', 'Numpad4', 'Numpad5', 'Numpad6',
   'Numpad7', 'Numpad8', 'Numpad9', 'NumpadDecimal']);
@@ -581,6 +582,9 @@ export function createInput(options: InputOptions): Input {
     forgetBrowserKeys();
     down.clear();
     cancelTouches();
+    releaseMouseButtons();
+    mouseDelivered.clear();
+    if (captured?.mouse) release();
     for (const g of [...grabs]) endGrab(g, 'blur');
   };
   window.addEventListener('blur', onWindowBlur);
@@ -667,7 +671,7 @@ export function createInput(options: InputOptions): Input {
   // pointer over: a window-manager grab or drag (grab()), and a popup of
   // the pressed client mapping (a popup grab: its surfaces then get the
   // pointer by position, as GTK's press-drag-release menus need).
-  let captured: { el: Element; id: number; conn: number; surface: number } | null = null;
+  let captured: { el: Element; id: number; conn: number; surface: number; mouse: boolean } | null = null;
   // elements whose capture release() let go, until their lostpointercapture
   // came: that one is ours, it ends no grab
   const letGo = new WeakSet<Element>();
@@ -739,6 +743,8 @@ export function createInput(options: InputOptions): Input {
     // are cancelled, held off like the pointer from here
     const left = new Set([captured?.conn, hovered]);
     g.ignore = captured?.el;
+    // The following pointerLeave ends the implicit grab.
+    mouseHeld.clear();
     release();
     for (const conn of left) if (conn) engine.pointerLeave(conn);
     hovered = 0;
@@ -972,10 +978,50 @@ export function createInput(options: InputOptions): Input {
     if (locked) {
       const lost = locked;
       locked = null;
+      releaseMouseButtons(lost.conn);
       engine.pointerLockLost(lost.conn);
     }
     // one of ours locked that nobody wants (a grant after the withdrawal)
     if (s) document.exitPointerLock();
+  });
+
+  // Every forwarded press is paired with its original Wayland connection.
+  // Further presses and releases in a chord may arrive as pointermove.
+  const mouseHeld = new Map<number, { conn: number; code: number }>();
+  const mouseDelivered = new Set<number>();
+  function releaseMouseButtons(conn?: number) {
+    for (const [button, owner] of mouseHeld) {
+      if (conn !== undefined && owner.conn !== conn) continue;
+      mouseHeld.delete(button);
+      engine.pointerButton(owner.conn, now(), owner.code, false);
+    }
+  }
+  function mouseButton(ev: PointerEvent, surface: { conn: number } | null | undefined) {
+    const code = BTN[ev.button], mask = MOUSE_BUTTON_MASK[ev.button];
+    if (code === undefined || mask === undefined) return;
+    const pressed = (ev.buttons & mask) !== 0;
+    let conn: number;
+    if (pressed) {
+      if (mouseHeld.has(ev.button)) return; // a duplicate must not retire the original gesture
+      mouseDelivered.delete(ev.button);
+      if (!surface) return;
+      conn = surface.conn;
+      mouseHeld.set(ev.button, { conn, code });
+      mouseDelivered.add(ev.button);
+    } else {
+      const owner = mouseHeld.get(ev.button);
+      if (!owner) return;
+      mouseHeld.delete(ev.button);
+      conn = owner.conn;
+    }
+    engine.pointerButton(conn, now(), code, pressed);
+    ev.preventDefault();
+  }
+  on('pointercancel', (ev) => {
+    if (ev.pointerType !== 'mouse') return;
+    releaseMouseButtons();
+    mouseDelivered.clear();
+    if (captured?.id === ev.pointerId) release();
   });
 
   // (no boundary events while the pointer is locked: it stays on its
@@ -997,6 +1043,10 @@ export function createInput(options: InputOptions): Input {
     if (overHeld.delete(ev.pointerId)) return; // never entered
     const s = locked ? null : target(ev);
     if (!s) return;
+    if (ev.pointerType === 'mouse') {
+      const next = ev.relatedTarget ? view.surfaceOf(ev.relatedTarget) : view.surfaceAt(ev.clientX, ev.clientY);
+      if (!ev.buttons || next?.conn !== s.conn) releaseMouseButtons(s.conn);
+    }
     engine.pointerLeave(s.conn);
     if (hovered === s.conn) hovered = 0;
   });
@@ -1005,9 +1055,18 @@ export function createInput(options: InputOptions): Input {
   // (so does the position: the lock froze it)
   on('pointermove', (ev) => {
     const s = touchPath.has(ev.pointerId) ? null : target(ev);
-    if (!s) return;
-    const [x, y] = local(ev);
-    engine.pointerMotion(s.conn, now(), x, y, { dx: ev.movementX || 0, dy: ev.movementY || 0, time: ev.timeStamp * 1000 });
+    if (s) {
+      const [x, y] = local(ev);
+      engine.pointerMotion(s.conn, now(), x, y, { dx: ev.movementX || 0, dy: ev.movementY || 0, time: ev.timeStamp * 1000 });
+    }
+    if (ev.pointerType !== 'mouse') return;
+    if (ev.button >= 0) mouseButton(ev, s);
+    else if (!ev.buttons && mouseHeld.size) {
+      // A buttonless move can be the first event after a missed release.
+      // Recover existing ownership only; motion never reconstructs a press.
+      releaseMouseButtons();
+      if (captured?.id === ev.pointerId) release();
+    }
   });
   on('pointerdown', (ev) => {
     readLocks(ev); // what a focus this press makes tells the app
@@ -1016,7 +1075,12 @@ export function createInput(options: InputOptions): Input {
     // by now, or stopped before it got here; a finger-only grab holds off
     // just its finger, so target() doesn't know of it)
     const s = grabsOf(ev.pointerId).length ? null : target(ev);
-    if (!s) return;
+    const mouse = ev.pointerType === 'mouse';
+    if (mouse) {
+      releaseMouseButtons();
+      mouseDelivered.clear();
+    }
+    if (!s || (mouse && BTN[ev.button] === undefined)) return;
     const touch = touchPath.has(ev.pointerId);
     // a finger whose pointerover was held for this decision: entered now,
     // as the over would have (before the keyboard's enter)
@@ -1036,15 +1100,18 @@ export function createInput(options: InputOptions): Input {
       ev.preventDefault();
       return touchDown(ev, s);
     }
-    const btn = BTN[ev.button];
-    if (btn !== undefined) engine.pointerButton(s.conn, now(), btn, true);
-    ev.preventDefault();
+    if (mouse) mouseButton(ev, s);
+    else {
+      const btn = ev.button < 3 ? BTN[ev.button] : undefined;
+      if (btn !== undefined) engine.pointerButton(s.conn, now(), btn, true);
+      ev.preventDefault();
+    }
     const el = ev.target as Element;
     if (captured && !captured.el.isConnected) captured = null; // its surface went (no lostpointercapture at it)
     if (!captured && typeof el.setPointerCapture === 'function') {
       try {
         el.setPointerCapture(ev.pointerId);
-        captured = { el, id: ev.pointerId, conn: s.conn, surface: s.surface };
+        captured = { el, id: ev.pointerId, conn: s.conn, surface: s.surface, mouse };
       } catch { /* not an active pointer */ }
     }
     // a press on a surface whose lock is still wanted: the user gesture
@@ -1054,18 +1121,37 @@ export function createInput(options: InputOptions): Input {
   // the last button went up (capture ends after pointerup), or the element
   // left the document (then the event goes to the document)
   on('lostpointercapture', (ev) => {
-    if (captured && ev.pointerId === captured.id) captured = null;
+    const c = captured;
+    if (!c || ev.pointerId !== c.id || (ev.target !== c.el && c.el.isConnected)) return;
+    captured = null;
+    if (c.mouse) releaseMouseButtons(c.conn);
   });
   on('pointerup', (ev) => {
     // (a grab's release is the grab's; a touch point's, the touch path's)
     const s = swallow.has(ev) || touchPath.has(ev.pointerId) ? null : target(ev);
+    if (ev.pointerType === 'mouse') return mouseButton(ev, s);
     if (!s) return;
-    const btn = BTN[ev.button];
+    const btn = ev.button < 3 ? BTN[ev.button] : undefined;
     if (btn !== undefined) engine.pointerButton(s.conn, now(), btn, false);
     ev.preventDefault();
   });
+  function cancelMouseDefault(ev: MouseEvent) {
+    // Capture can move the auxclick's target outside the original surface.
+    if (mouseDelivered.has(ev.button)) ev.preventDefault();
+  }
+  const pointerKind = (ev: MouseEvent) => (ev as Partial<PointerEvent>).pointerType;
+  // Some browsers attach side-button navigation to mouseup rather than auxclick.
+  // Compatibility events can suppress native behavior, but never send Wayland input.
+  on('mouseup', (ev) => {
+    if (ev.button === 3 || ev.button === 4) cancelMouseDefault(ev);
+  });
+  on('auxclick', (ev) => {
+    if (!pointerKind(ev) || pointerKind(ev) === 'mouse') cancelMouseDefault(ev);
+  });
   on('contextmenu', (ev) => {
-    if (view.surfaceOf(ev.target)) ev.preventDefault();
+    const kind = pointerKind(ev);
+    if (kind === 'mouse' || (!kind && ev.button === 2)) cancelMouseDefault(ev);
+    else if (view.surfaceOf(ev.target)) ev.preventDefault();
   });
   on('wheel', (ev) => {
     const s = target(ev);
@@ -1124,6 +1210,7 @@ export function createInput(options: InputOptions): Input {
         if (ev.role !== ROLE_TOPLEVEL) forget((a) => a.conn === ev.conn && a.surface === ev.surface, true);
         break;
       case 'disconnect':
+        for (const [button, owner] of mouseHeld) if (owner.conn === ev.conn) mouseHeld.delete(button);
         textInput.delete(ev.conn);
         if (hovered === ev.conn) hovered = 0;
         for (const [id, p] of points) if (p.conn === ev.conn) points.delete(id); // (no calls for a dead conn)
@@ -1172,6 +1259,8 @@ export function createInput(options: InputOptions): Input {
       points.clear();
       touchPath.clear();
       overHeld.clear();
+      mouseHeld.clear();
+      mouseDelivered.clear();
       release();
       lockWant = null;
       if (locked) releaseLock();
